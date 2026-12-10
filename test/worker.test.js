@@ -140,6 +140,11 @@ const bad = [
   ["编号格式不对", (m) => void (m.id = "../../etc"), "bad_id"],
   ["编号里的日期离今天太远", (m) => void (m.id = "fb-20250101-000000-abcd"), "bad_id"],
   ["类别不认识", (m) => void (m.category = "spam"), "bad_category"],
+  ["编号是 40 天前的", (m) => void (m.id = "fb-20261011-120000-abcd"), "bad_id"],
+  ["编号是 40 天后的", (m) => void (m.id = "fb-20261230-120000-abcd"), "bad_id"],
+  ["问题出在哪不认识", (m) => void (m.area = "server"), "bad_area"],
+  ["问题出在哪不是字符串", (m) => void (m.area = 1), "bad_area"],
+  ["问题出在哪是空字符串", (m) => void (m.area = ""), "bad_area"],
   ["清单里有不该有的文件名", (m) => void m.files.push("../x.sh"), "bad_files"],
   ["截图是 svg", (m) => void m.files.push("shots/2.svg"), "bad_files"],
   ["截图后缀大写", (m) => void m.files.push("shots/2.JPG"), "bad_files"],
@@ -166,6 +171,52 @@ for (const ext of ["png", "jpg", "jpeg", "webp"]) {
     assert.equal((await r.json()).error, "files_mismatch");
   });
 }
+
+test("旧客户端的清单没有 area：照收，存成 null", async () => {
+  const e = env();
+  assert.equal((await handle(post(), e)).status, 200);
+  const stored = JSON.parse(await (await e.BUCKET.get(`${keyPrefix(meta.id)}manifest.json`)).text());
+  assert.equal(stored.area, null);
+  assert.equal(stored.category, "bug");
+});
+
+test("类别 good（表现得好）照收", async () => {
+  const e = env();
+  const r = await handle(await rebuilt((m) => void (m.category = "good")), e);
+  assert.equal(r.status, 200);
+  const stored = JSON.parse(await (await e.BUCKET.get(`${keyPrefix(meta.id)}manifest.json`)).text());
+  assert.equal(stored.category, "good");
+});
+
+for (const area of ["maapilot", "agent", "maa", "game", "unsure", null]) {
+  test(`问题出在哪 ${area}：照收、存下、写进通知`, async () => {
+    const sent = [];
+    const e = env({
+      TELEGRAM_BOT_TOKEN: "t",
+      TELEGRAM_CHAT_ID: "c",
+      TELEGRAM_FETCH: async (url, init) => {
+        sent.push(JSON.parse(init.body));
+        return new Response("{}");
+      },
+    });
+    const r = await handle(await rebuilt((m) => void (m.area = area)), e);
+    assert.equal(r.status, 200);
+    const stored = JSON.parse(await (await e.BUCKET.get(`${keyPrefix(meta.id)}manifest.json`)).text());
+    assert.equal(stored.area, area);
+    const head = sent[0].text.split("\n")[0];
+    assert.equal(head, area ? `MaaPilot 新反馈 [bug] 出在 ${area}` : "MaaPilot 新反馈 [bug]");
+  });
+}
+
+test("编号是 20 天前的（定时日常里起草、用户回来再发）：照收", async () => {
+  const id = "fb-20261031-044000-abcd";
+  const e = env();
+  const r = await handle(await rebuilt((m) => void (m.id = id)), e);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, id });
+  assert.ok(e.BUCKET.objects.has(`feedback/2026/10/31/${id}/bundle.zip`));
+  assert.ok(e.BUCKET.objects.has(`days/2026-11-20/${id}`));
+});
 
 test("不是 zip 的包不收", async () => {
   const junk = new TextEncoder().encode("this is not a zip file, just some text padding".repeat(2));
@@ -214,6 +265,8 @@ test("通知的文字", () => {
   assert.equal(text.split("\n")[0], "MaaPilot 新反馈 [idea]");
   assert.match(text, /\*日常\*/);
   assert.match(text, /2 KB · 另带 shots\/1\.png/);
+  const good = notifyText({ category: "good", area: "agent", preview: "p", id: "fb-20261120-233323-33e1", bytes: 1, files: ["feedback.json"] });
+  assert.equal(good.split("\n")[0], "MaaPilot 新反馈 [good] 出在 agent");
 });
 
 test("取回要密钥：没有或不对都当不存在", async () => {

@@ -11,7 +11,10 @@ export const DEFAULTS = {
 
 const SCHEMA = 1;
 const ID_RE = /^fb-(\d{4})(\d{2})(\d{2})-\d{6}-[0-9a-f]{4}$/;
-const CATEGORIES = new Set(["bug", "experience", "idea", "other"]);
+const CATEGORIES = new Set(["bug", "experience", "idea", "good", "other"]);
+// 问题出在哪（可选；旧客户端不带）
+const AREAS = new Set(["maapilot", "agent", "maa", "game", "unsure"]);
+const ID_MAX_DAYS = 30; // 编号里的日期离今天最多差几天（客户端的草稿最多留 28 天）
 // 客户端会产生的文件名，别的一律不收。截图收常见的位图格式；svg 能带脚本，不收
 const FILE_RE = /^(feedback\.json|session\.md|session-raw\.txt|maa-log\.txt|shots\/[1-9]\.(png|jpe?g|webp))$/;
 const MULTIPART_OVERHEAD = 64 * 1024;
@@ -113,6 +116,7 @@ async function receive(request, env, ctx) {
     created_at: str(manifest.created_at, 40),
     received_at: now.toISOString(),
     category: manifest.category,
+    area: manifest.area ?? null,
     maapilot: str(manifest.maapilot, 40),
     digest: str(manifest.digest, 64),
     preview: str(manifest.preview, 200),
@@ -168,8 +172,9 @@ export async function checkSubmission(manifest, bundle, now) {
   const m = typeof manifest.id === "string" ? ID_RE.exec(manifest.id) : null;
   if (!m) return "bad_id";
   const idDay = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  if (!Number.isFinite(idDay) || Math.abs(now.getTime() - idDay) > 3 * 86400_000) return "bad_id"; // 编号里的日期离今天太远
+  if (!Number.isFinite(idDay) || Math.abs(now.getTime() - idDay) > ID_MAX_DAYS * 86400_000) return "bad_id"; // 编号里的日期离今天太远
   if (!CATEGORIES.has(manifest.category)) return "bad_category";
+  if (manifest.area !== undefined && manifest.area !== null && !AREAS.has(manifest.area)) return "bad_area";
   if (typeof manifest.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.sha256)) return "bad_manifest";
   if (!Array.isArray(manifest.files) || manifest.files.length === 0 || manifest.files.length > DEFAULTS.MAX_FILES) {
     return "bad_files";
@@ -239,7 +244,7 @@ export function notifyText(m) {
   const kb = Math.max(1, Math.round(m.bytes / 1024));
   const extra = m.files.filter((f) => f !== "feedback.json" && f !== "session.md");
   return [
-    `MaaPilot 新反馈 [${m.category}]`,
+    `MaaPilot 新反馈 [${m.category}]` + (m.area ? ` 出在 ${m.area}` : ""),
     m.preview || "（没有预览）",
     "",
     `编号 ${m.id}`,
