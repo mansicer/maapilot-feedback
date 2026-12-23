@@ -350,3 +350,62 @@ test("并发同编号不同内容不会覆盖已提交的包", async () => {
   const stored = JSON.parse(await (await e.BUCKET.get(`${prefix}manifest.json`)).text());
   assert.equal(await sha256Hex((await e.BUCKET.get(`${prefix}bundle.zip`)).body), stored.sha256);
 });
+
+
+test("配额写入遇到 R2 限流后退避重试", async () => {
+  const e = env();
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  const key = "days/2026-11-20/.quota.json";
+  let writes = 0;
+  e.BUCKET.put = async (k, ...args) => {
+    if (k === key && ++writes === 1) throw new Error("put: Too many requests. (10058)");
+    return put(k, ...args);
+  };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 200);
+  assert.equal(writes, 2);
+  assert.deepEqual(JSON.parse(await (await e.BUCKET.get(key)).text()), [meta.id]);
+});
+
+test("限流退避后重新读取配额，不会覆盖已经占满的额度", async () => {
+  const e = env({ DAILY_MAX: "1" });
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  const key = "days/2026-11-20/.quota.json";
+  const competitor = "fb-20261120-000001-aaaa";
+  let writes = 0;
+  e.BUCKET.put = async (k, ...args) => {
+    if (k === key && ++writes === 1) {
+      await put(key, JSON.stringify([competitor]));
+      throw new Error("put: Too many requests. (10058)");
+    }
+    return put(k, ...args);
+  };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 429);
+  assert.equal((await result.json()).error, "daily_limit");
+  assert.equal(writes, 1);
+  assert.deepEqual(JSON.parse(await (await e.BUCKET.get(key)).text()), [competitor]);
+  assert.ok(!e.BUCKET.objects.has(`${keyPrefix(meta.id)}manifest.json`));
+});
+
+test("非限流的 R2 写入错误不会被无限重试", async () => {
+  const e = env();
+  let writes = 0;
+  e.BUCKET.put = async () => {
+    writes++;
+    throw new Error("put: Access denied. (10003)");
+  };
+  await assert.rejects(handle(post(), e), /10003/);
+  assert.equal(writes, 1);
+});
+
+test("配额条件写入争用的重试次数有上限，返回临时限流而非额度已满", async () => {
+  const e = env();
+  let writes = 0;
+  e.BUCKET.put = async () => { writes++; return null; };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 429);
+  assert.equal((await result.json()).error, "rate_limited");
+  assert.equal(writes, 12);
+  assert.equal(e.BUCKET.objects.size, 0);
+});

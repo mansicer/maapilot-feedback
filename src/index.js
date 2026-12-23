@@ -102,7 +102,9 @@ async function receive(request, env, ctx) {
   if (claim && (await claim.text()) !== manifest.sha256) return json(409, { ok: false, error: "id_taken" });
 
   const day = now.toISOString().slice(0, 10);
-  if (!(await reserveDaily(env.BUCKET, day, manifest.id, dailyMax))) return json(429, { ok: false, error: "daily_limit" });
+  const quota = await reserveDaily(env.BUCKET, day, manifest.id, dailyMax);
+  if (quota === null) return json(429, { ok: false, error: "rate_limited" });
+  if (!quota) return json(429, { ok: false, error: "daily_limit" });
   if (!claim) {
     const created = await env.BUCKET.put(claimKey, manifest.sha256, { onlyIf: { etagDoesNotMatch: "*" } });
     if (!created) {
@@ -160,12 +162,21 @@ async function reserveDaily(bucket, day, id, max) {
     }
     if (ids.includes(id)) return true;
     if (ids.length >= max) return false;
-    const result = await bucket.put(key, JSON.stringify([...ids, id]), {
-      onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
-    });
-    if (result) return true;
+    try {
+      const result = await bucket.put(key, JSON.stringify([...ids, id]), {
+        onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+      });
+      if (result) return true;
+    } catch (error) {
+      // R2 单 key 每秒至多一次并发写；Workers 绑定把 10058 写在错误消息末尾。
+      // 只重试限流错误，每次重新读取 ETag 和配额，不能复用已经过期的写入条件。
+      if (error?.status !== 429 && !/\(10058\)$/.test(error?.message || "")) throw error;
+      if (attempt === 11) return null;
+      const delay = Math.min(1000 * 2 ** attempt, 2000) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
   }
-  throw new Error("daily quota contention");
+  return null; // 争用尚未消退，不是当天额度已满；让客户端稍后原样重试。
 }
 
 async function duplicate(env, ctx, existing, manifest) {
