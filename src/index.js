@@ -297,12 +297,15 @@ async function adminList(request, env, url) {
   const day = url.searchParams.get("day") || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(400, { ok: false, error: "bad_day" });
   const listed = await env.BUCKET.list({ prefix: `days/${day}/`, limit: 1000 });
+  const ids = listed.objects.map((o) => o.key.split("/").pop()).filter((id) => ID_RE.test(id));
   const items = [];
-  for (const o of listed.objects) {
-    const id = o.key.split("/").pop();
-    if (!ID_RE.test(id)) continue;
-    const m = await env.BUCKET.get(`${keyPrefix(id)}manifest.json`);
-    if (m) items.push(JSON.parse(await m.text()));
+  // R2 读请求彼此独立；有界并发保证不会一口气打开数百个请求，并保留列表顺序。
+  for (let at = 0; at < ids.length; at += 6) {
+    const batch = await Promise.all(ids.slice(at, at + 6).map(async (id) => {
+      const m = await env.BUCKET.get(`${keyPrefix(id)}manifest.json`);
+      return m ? JSON.parse(await m.text()) : null;
+    }));
+    items.push(...batch.filter((m) => m !== null));
   }
   return json(200, { ok: true, day, items });
 }
