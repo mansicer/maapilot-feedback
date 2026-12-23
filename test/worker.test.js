@@ -12,15 +12,23 @@ const NOW = "2026-11-20T16:00:00Z";
 class Bucket {
   constructor() {
     this.objects = new Map();
+    this.etags = new Map();
+    this.version = 0;
   }
-  async put(key, value) {
+  async put(key, value, options = {}) {
+    const old = this.etags.get(key);
+    if (options.onlyIf?.etagDoesNotMatch === "*" && old !== undefined) return null;
+    if (options.onlyIf?.etagMatches !== undefined && options.onlyIf.etagMatches !== old) return null;
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     this.objects.set(key, bytes);
+    const etag = String(++this.version);
+    this.etags.set(key, etag);
+    return { etag };
   }
   async get(key) {
     const bytes = this.objects.get(key);
     if (!bytes) return null;
-    return { body: bytes, text: async () => new TextDecoder().decode(bytes) };
+    return { etag: this.etags.get(key), body: bytes, text: async () => new TextDecoder().decode(bytes) };
   }
   async list({ prefix }) {
     return { objects: [...this.objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
@@ -289,4 +297,56 @@ test("取回要密钥：没有或不对都当不存在", async () => {
   const none = env();
   await handle(post(), none);
   assert.equal((await handle(new Request(url, { headers: { authorization: "Bearer " } }), none)).status, 404);
+});
+
+test("并发请求不会突破每日配额", async () => {
+  const e = env({ DAILY_MAX: "1" });
+  const other = await rebuilt((m) => { m.id = "fb-20261120-000001-aaaa"; });
+  const result = await Promise.all([handle(post(), e), handle(other, e)]);
+  assert.deepEqual(result.map((r) => r.status).sort(), [200, 429]);
+  assert.equal([...e.BUCKET.objects.keys()].filter((k) => k.endsWith("manifest.json")).length, 1);
+});
+
+test("同时提交同一内容只建一个索引、通知一次", async () => {
+  let notifications = 0;
+  const e = env({
+    TELEGRAM_BOT_TOKEN: "t", TELEGRAM_CHAT_ID: "c",
+    TELEGRAM_FETCH: async () => { notifications++; return new Response("{}"); },
+  });
+  const result = await Promise.all([handle(post(), e), handle(post(), e)]);
+  assert.deepEqual(result.map((r) => r.status), [200, 200]);
+  assert.equal((await Promise.all(result.map((r) => r.json()))).filter((r) => r.duplicate).length, 1);
+  assert.equal(notifications, 1);
+});
+
+test("清单已写入但索引失败后，原样重试补齐索引", async () => {
+  const e = env();
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  let fail = true;
+  e.BUCKET.put = async (key, ...args) => {
+    if (fail && key === `days/2026-11-20/${meta.id}`) {
+      fail = false;
+      throw new Error("temporary R2 failure");
+    }
+    return put(key, ...args);
+  };
+  await assert.rejects(handle(post(), e), /temporary R2 failure/);
+  const response = await handle(post(), e);
+  assert.deepEqual(await response.json(), { ok: true, id: meta.id, duplicate: true });
+  assert.ok(e.BUCKET.objects.has(`days/2026-11-20/${meta.id}`));
+});
+
+test("并发同编号不同内容不会覆盖已提交的包", async () => {
+  const e = env();
+  const other = await rebuilt(async (m, bundle) => {
+    // 更改 ZIP 的时间戳字节：仍然是合法 ZIP，但不再是同一份内容指纹。
+    bundle[10] ^= 1;
+    m.sha256 = await sha256Hex(bundle);
+    return { bundle };
+  });
+  const result = await Promise.all([handle(post(), e), handle(other, e)]);
+  assert.deepEqual(result.map((r) => r.status).sort(), [200, 409]);
+  const prefix = keyPrefix(meta.id);
+  const stored = JSON.parse(await (await e.BUCKET.get(`${prefix}manifest.json`)).text());
+  assert.equal(await sha256Hex((await e.BUCKET.get(`${prefix}bundle.zip`)).body), stored.sha256);
 });
