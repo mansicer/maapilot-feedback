@@ -245,7 +245,7 @@ export async function checkSubmission(manifest, bundle, now) {
   if (!Array.isArray(manifest.files) || manifest.files.length === 0 || manifest.files.length > DEFAULTS.MAX_FILES) {
     return "bad_files";
   }
-  if (!manifest.files.every((f) => typeof f === "string" && FILE_RE.test(f))) return "bad_files";
+  if (!manifest.files.every((f) => typeof f === "string" && FILE_RE.test(f)) || new Set(manifest.files).size !== manifest.files.length) return "bad_files";
   if (!manifest.files.includes("feedback.json")) return "bad_files";
   if (manifest.bytes !== bundle.length) return "size_mismatch";
   if ((await sha256Hex(bundle)) !== manifest.sha256) return "hash_mismatch";
@@ -256,6 +256,7 @@ export async function checkSubmission(manifest, bundle, now) {
   const want = [...manifest.files].sort();
   if (names.length !== want.length || names.some((n, i) => n !== want[i])) return "files_mismatch";
   if (entries.reduce((s, e) => s + e.size, 0) > DEFAULTS.MAX_UNPACKED) return "too_big_unpacked";
+  if (!(await verifyPayloads(bundle, entries))) return "bad_zip";
   return null;
 }
 
@@ -264,39 +265,94 @@ export async function sha256Hex(bytes) {
   return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** zip 的目录：[{name, size（解压后）}]；不是 zip、目录坏了返回 null。只看目录，不解压。 */
+/** 只接受客户端产生的普通、单卷 ZIP 文件。目录与本地文件头必须一致，不允许重叠、重复文件或特殊文件。 */
 export function zipEntries(bytes) {
   if (bytes.length < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u16 = (at) => view.getUint16(at, true);
+  const u32 = (at) => view.getUint32(at, true);
   let eocd = -1;
   for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 22 - 65535); i--) {
-    if (view.getUint32(i, true) === 0x06054b50) {
+    if (u32(i) === 0x06054b50 && i + 22 + u16(i + 20) === bytes.length) {
       eocd = i;
       break;
     }
   }
-  if (eocd < 0) return null;
-  const count = view.getUint16(eocd + 10, true);
-  let at = view.getUint32(eocd + 16, true);
-  const out = [];
+  if (eocd < 0 || u16(eocd + 4) || u16(eocd + 6)) return null;
+  const count = u16(eocd + 10);
+  const start = u32(eocd + 16);
+  if (count === 0 || count > DEFAULTS.MAX_FILES || u16(eocd + 8) !== count || start + u32(eocd + 12) !== eocd) return null;
+  let at = start;
+  const out = [], seen = new Set();
   const dec = new TextDecoder("utf-8", { fatal: true });
   for (let i = 0; i < count; i++) {
-    if (at + 46 > bytes.length || view.getUint32(at, true) !== 0x02014b50) return null;
-    const size = view.getUint32(at + 24, true);
-    const nameLen = view.getUint16(at + 28, true);
-    const extraLen = view.getUint16(at + 30, true);
-    const commentLen = view.getUint16(at + 32, true);
-    if (at + 46 + nameLen > bytes.length) return null;
+    if (at + 46 > eocd || u32(at) !== 0x02014b50) return null;
+    const flags = u16(at + 8), method = u16(at + 10), crc = u32(at + 16);
+    const packed = u32(at + 20), size = u32(at + 24);
+    const nameLen = u16(at + 28), extraLen = u16(at + 30), commentLen = u16(at + 32);
+    const attr = u32(at + 38), offset = u32(at + 42);
+    const type = (attr >>> 16) & 0xf000;
+    const next = at + 46 + nameLen + extraLen + commentLen;
+    if (next > eocd || u16(at + 34) || (flags & ~0x800) || ![0, 8].includes(method) ||
+        (type !== 0 && type !== 0x8000) || (attr & 0x10) || offset + 30 > start) return null;
+    if (u32(offset) !== 0x04034b50 || u16(offset + 6) !== flags || u16(offset + 8) !== method ||
+        u32(offset + 14) !== crc || u32(offset + 18) !== packed || u32(offset + 22) !== size ||
+        u16(offset + 26) !== nameLen) return null;
+    const data = offset + 30 + nameLen + u16(offset + 28);
+    if (data + packed > start || (method === 0 && packed !== size)) return null;
     let name;
     try {
       name = dec.decode(bytes.subarray(at + 46, at + 46 + nameLen));
+      if (dec.decode(bytes.subarray(offset + 30, offset + 30 + nameLen)) !== name) return null;
     } catch {
       return null;
     }
-    out.push({ name, size });
-    at += 46 + nameLen + extraLen + commentLen;
+    if (!FILE_RE.test(name) || seen.has(name)) return null;
+    seen.add(name);
+    out.push({ name, size, method, crc, offset, data, packed });
+    at = next;
   }
-  return out;
+  if (at !== eocd) return null;
+  let end = 0;
+  for (const entry of [...out].sort((a, b) => a.offset - b.offset)) {
+    if (entry.offset !== end) return null;
+    end = entry.data + entry.packed;
+  }
+  return end === start ? out : null;
+}
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
+  for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  return value >>> 0;
+});
+
+async function verifyPayloads(bytes, entries) {
+  try {
+    for (const entry of entries) {
+      let stream = new Blob([bytes.subarray(entry.data, entry.data + entry.packed)]).stream();
+      if (entry.method === 8) stream = stream.pipeThrough(new DecompressionStream("deflate-raw"));
+      const reader = stream.getReader();
+      let size = 0, crc = 0xffffffff;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > entry.size) {
+            await reader.cancel();
+            return false;
+          }
+          for (const b of value) crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ b) & 0xff];
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (size !== entry.size || ((crc ^ 0xffffffff) >>> 0) !== entry.crc) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function keyPrefix(id) {

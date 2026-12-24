@@ -410,6 +410,22 @@ test("配额条件写入争用的重试次数有上限，返回临时限流而�
   assert.equal(e.BUCKET.objects.size, 0);
 });
 
+test("拒绝压缩内容与目录不一致的反馈", async () => {
+  const r = await handle(await rebuilt(async (m, bundle) => {
+    const entries = zipEntries(bundle);
+    bundle[entries[0].data] ^= 1;
+    m.sha256 = await sha256Hex(bundle);
+    return { bundle };
+  }), env());
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, "bad_zip");
+});
+
+test("拒绝重复的文件清单", async () => {
+  const r = await handle(await rebuilt((m) => m.files.push("feedback.json")), env());
+  assert.equal((await r.json()).error, "bad_files");
+});
+
 test("后台列表有界并行读取，保留顺序", async () => {
   const e = env({ ADMIN_TOKEN: "admin" });
   const ids = Array.from({ length: 13 }, (_, i) => `fb-20261120-0000${String(i).padStart(2, "0")}-aaaa`);
