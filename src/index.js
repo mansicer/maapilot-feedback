@@ -142,6 +142,19 @@ async function receive(request, env, ctx) {
   return json(200, { ok: true, id: manifest.id });
 }
 
+/** 分页读当天已提交的编号；配额元数据与索引共用前缀，但不是反馈。 */
+async function dailyIds(bucket, day) {
+  const prefix = `days/${day}/`;
+  const ids = [];
+  let cursor;
+  do {
+    const listed = await bucket.list({ prefix, limit: 1000, cursor });
+    ids.push(...listed.objects.map((o) => o.key.slice(prefix.length)).filter((id) => ID_RE.test(id)));
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+  return ids;
+}
+
 /** 旧存储桶当天的索引也是配额：初始化时分页扫描，随后用 ETag 保护读改写。 */
 async function reserveDaily(bucket, day, id, max) {
   const prefix = `days/${day}/`;
@@ -153,12 +166,7 @@ async function reserveDaily(bucket, day, id, max) {
       ids = JSON.parse(await current.text());
       if (!Array.isArray(ids)) throw new Error("invalid daily quota");
     } else {
-      let cursor;
-      do {
-        const listed = await bucket.list({ prefix, limit: 1000, cursor });
-        ids.push(...listed.objects.map((o) => o.key.slice(prefix.length)).filter((id) => ID_RE.test(id)));
-        cursor = listed.truncated ? listed.cursor : undefined;
-      } while (cursor);
+      ids = await dailyIds(bucket, day);
     }
     if (ids.includes(id)) return true;
     if (ids.length >= max) return false;
@@ -420,8 +428,7 @@ async function adminList(request, env, url) {
   if (!(await authorized(request, env))) return json(404, { ok: false, error: "not_found" });
   const day = url.searchParams.get("day") || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(400, { ok: false, error: "bad_day" });
-  const listed = await env.BUCKET.list({ prefix: `days/${day}/`, limit: 1000 });
-  const ids = listed.objects.map((o) => o.key.split("/").pop()).filter((id) => ID_RE.test(id));
+  const ids = await dailyIds(env.BUCKET, day);
   const items = [];
   // R2 读请求彼此独立；有界并发保证不会一口气打开数百个请求，并保留列表顺序。
   for (let at = 0; at < ids.length; at += 6) {

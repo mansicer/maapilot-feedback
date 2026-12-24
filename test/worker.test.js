@@ -451,3 +451,28 @@ test("后台列表有界并行读取，保留顺序", async () => {
   assert.deepEqual((await response.json()).items.map((m) => m.id), ids);
   assert.ok(peak > 1 && peak <= 6);
 });
+
+test("后台列表跨页读取满额反馈，不把配额元数据当成反馈", async () => {
+  const e = env({ ADMIN_TOKEN: "admin", DAILY_MAX: "1000" });
+  const prefix = "days/2026-11-20/";
+  const ids = Array.from({ length: 1000 }, (_, i) => `fb-20261120-${String(i).padStart(6, "0")}-aaaa`);
+  await e.BUCKET.put(prefix + ".quota.json", JSON.stringify(ids));
+  for (const id of ids) {
+    await e.BUCKET.put(prefix + id, "");
+    await e.BUCKET.put(`${keyPrefix(id)}manifest.json`, JSON.stringify({ id }));
+  }
+  const cursors = [];
+  e.BUCKET.list = async ({ prefix, limit, cursor }) => {
+    cursors.push(cursor ?? null);
+    const keys = [...e.BUCKET.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const start = Number(cursor ?? 0);
+    const end = Math.min(start + limit, keys.length);
+    return { objects: keys.slice(start, end).map((key) => ({ key })), truncated: end < keys.length, cursor: String(end) };
+  };
+  const response = await handle(new Request("https://feedback.example/feedback?day=2026-11-20", {
+    headers: { authorization: "Bearer admin" },
+  }), e);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items.map((m) => m.id), ids);
+  assert.deepEqual(cursors, [null, "1000"]);
+});
