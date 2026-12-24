@@ -12,15 +12,23 @@ const NOW = "2026-11-20T16:00:00Z";
 class Bucket {
   constructor() {
     this.objects = new Map();
+    this.etags = new Map();
+    this.version = 0;
   }
-  async put(key, value) {
+  async put(key, value, options = {}) {
+    const old = this.etags.get(key);
+    if (options.onlyIf?.etagDoesNotMatch === "*" && old !== undefined) return null;
+    if (options.onlyIf?.etagMatches !== undefined && options.onlyIf.etagMatches !== old) return null;
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     this.objects.set(key, bytes);
+    const etag = String(++this.version);
+    this.etags.set(key, etag);
+    return { etag };
   }
   async get(key) {
     const bytes = this.objects.get(key);
     if (!bytes) return null;
-    return { body: bytes, text: async () => new TextDecoder().decode(bytes) };
+    return { etag: this.etags.get(key), body: bytes, text: async () => new TextDecoder().decode(bytes) };
   }
   async list({ prefix }) {
     return { objects: [...this.objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
@@ -291,6 +299,117 @@ test("取回要密钥：没有或不对都当不存在", async () => {
   assert.equal((await handle(new Request(url, { headers: { authorization: "Bearer " } }), none)).status, 404);
 });
 
+test("并发请求不会突破每日配额", async () => {
+  const e = env({ DAILY_MAX: "1" });
+  const other = await rebuilt((m) => { m.id = "fb-20261120-000001-aaaa"; });
+  const result = await Promise.all([handle(post(), e), handle(other, e)]);
+  assert.deepEqual(result.map((r) => r.status).sort(), [200, 429]);
+  assert.equal([...e.BUCKET.objects.keys()].filter((k) => k.endsWith("manifest.json")).length, 1);
+});
+
+test("同时提交同一内容只建一个索引、通知一次", async () => {
+  let notifications = 0;
+  const e = env({
+    TELEGRAM_BOT_TOKEN: "t", TELEGRAM_CHAT_ID: "c",
+    TELEGRAM_FETCH: async () => { notifications++; return new Response("{}"); },
+  });
+  const result = await Promise.all([handle(post(), e), handle(post(), e)]);
+  assert.deepEqual(result.map((r) => r.status), [200, 200]);
+  assert.equal((await Promise.all(result.map((r) => r.json()))).filter((r) => r.duplicate).length, 1);
+  assert.equal(notifications, 1);
+});
+
+test("清单已写入但索引失败后，原样重试补齐索引", async () => {
+  const e = env();
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  let fail = true;
+  e.BUCKET.put = async (key, ...args) => {
+    if (fail && key === `days/2026-11-20/${meta.id}`) {
+      fail = false;
+      throw new Error("temporary R2 failure");
+    }
+    return put(key, ...args);
+  };
+  await assert.rejects(handle(post(), e), /temporary R2 failure/);
+  const response = await handle(post(), e);
+  assert.deepEqual(await response.json(), { ok: true, id: meta.id, duplicate: true });
+  assert.ok(e.BUCKET.objects.has(`days/2026-11-20/${meta.id}`));
+});
+
+test("并发同编号不同内容不会覆盖已提交的包", async () => {
+  const e = env();
+  const other = await rebuilt(async (m, bundle) => {
+    // 更改 ZIP 的时间戳字节：仍然是合法 ZIP，但不再是同一份内容指纹。
+    bundle[10] ^= 1;
+    m.sha256 = await sha256Hex(bundle);
+    return { bundle };
+  });
+  const result = await Promise.all([handle(post(), e), handle(other, e)]);
+  assert.deepEqual(result.map((r) => r.status).sort(), [200, 409]);
+  const prefix = keyPrefix(meta.id);
+  const stored = JSON.parse(await (await e.BUCKET.get(`${prefix}manifest.json`)).text());
+  assert.equal(await sha256Hex((await e.BUCKET.get(`${prefix}bundle.zip`)).body), stored.sha256);
+});
+
+
+test("配额写入遇到 R2 限流后退避重试", async () => {
+  const e = env();
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  const key = "days/2026-11-20/.quota.json";
+  let writes = 0;
+  e.BUCKET.put = async (k, ...args) => {
+    if (k === key && ++writes === 1) throw new Error("put: Too many requests. (10058)");
+    return put(k, ...args);
+  };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 200);
+  assert.equal(writes, 2);
+  assert.deepEqual(JSON.parse(await (await e.BUCKET.get(key)).text()), [meta.id]);
+});
+
+test("限流退避后重新读取配额，不会覆盖已经占满的额度", async () => {
+  const e = env({ DAILY_MAX: "1" });
+  const put = e.BUCKET.put.bind(e.BUCKET);
+  const key = "days/2026-11-20/.quota.json";
+  const competitor = "fb-20261120-000001-aaaa";
+  let writes = 0;
+  e.BUCKET.put = async (k, ...args) => {
+    if (k === key && ++writes === 1) {
+      await put(key, JSON.stringify([competitor]));
+      throw new Error("put: Too many requests. (10058)");
+    }
+    return put(k, ...args);
+  };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 429);
+  assert.equal((await result.json()).error, "daily_limit");
+  assert.equal(writes, 1);
+  assert.deepEqual(JSON.parse(await (await e.BUCKET.get(key)).text()), [competitor]);
+  assert.ok(!e.BUCKET.objects.has(`${keyPrefix(meta.id)}manifest.json`));
+});
+
+test("非限流的 R2 写入错误不会被无限重试", async () => {
+  const e = env();
+  let writes = 0;
+  e.BUCKET.put = async () => {
+    writes++;
+    throw new Error("put: Access denied. (10003)");
+  };
+  await assert.rejects(handle(post(), e), /10003/);
+  assert.equal(writes, 1);
+});
+
+test("配额条件写入争用的重试次数有上限，返回临时限流而非额度已满", async () => {
+  const e = env();
+  let writes = 0;
+  e.BUCKET.put = async () => { writes++; return null; };
+  const result = await handle(post(), e);
+  assert.equal(result.status, 429);
+  assert.equal((await result.json()).error, "rate_limited");
+  assert.equal(writes, 12);
+  assert.equal(e.BUCKET.objects.size, 0);
+});
+
 test("拒绝压缩内容与目录不一致的反馈", async () => {
   const r = await handle(await rebuilt(async (m, bundle) => {
     const entries = zipEntries(bundle);
@@ -331,4 +450,29 @@ test("后台列表有界并行读取，保留顺序", async () => {
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).items.map((m) => m.id), ids);
   assert.ok(peak > 1 && peak <= 6);
+});
+
+test("后台列表跨页读取满额反馈，不把配额元数据当成反馈", async () => {
+  const e = env({ ADMIN_TOKEN: "admin", DAILY_MAX: "1000" });
+  const prefix = "days/2026-11-20/";
+  const ids = Array.from({ length: 1000 }, (_, i) => `fb-20261120-${String(i).padStart(6, "0")}-aaaa`);
+  await e.BUCKET.put(prefix + ".quota.json", JSON.stringify(ids));
+  for (const id of ids) {
+    await e.BUCKET.put(prefix + id, "");
+    await e.BUCKET.put(`${keyPrefix(id)}manifest.json`, JSON.stringify({ id }));
+  }
+  const cursors = [];
+  e.BUCKET.list = async ({ prefix, limit, cursor }) => {
+    cursors.push(cursor ?? null);
+    const keys = [...e.BUCKET.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const start = Number(cursor ?? 0);
+    const end = Math.min(start + limit, keys.length);
+    return { objects: keys.slice(start, end).map((key) => ({ key })), truncated: end < keys.length, cursor: String(end) };
+  };
+  const response = await handle(new Request("https://feedback.example/feedback?day=2026-11-20", {
+    headers: { authorization: "Bearer admin" },
+  }), e);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items.map((m) => m.id), ids);
+  assert.deepEqual(cursors, [null, "1000"]);
 });

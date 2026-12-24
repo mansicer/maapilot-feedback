@@ -93,22 +93,25 @@ async function receive(request, env, ctx) {
   if (problem) return json(400, { ok: false, error: problem });
 
   const prefix = keyPrefix(manifest.id);
-  const existing = await env.BUCKET.get(`${prefix}manifest.json`);
-  if (existing) {
-    // 客户端断线后会原样重发：内容一样就当已经收下
-    let old = {};
-    try {
-      old = JSON.parse(await existing.text());
-    } catch {
-      old = {};
-    }
-    if (old.sha256 === manifest.sha256) return json(200, { ok: true, id: manifest.id, duplicate: true });
-    return json(409, { ok: false, error: "id_taken" });
-  }
+  const manifestKey = `${prefix}manifest.json`;
+  const claimKey = `${prefix}reservation.json`;
+  const existing = await env.BUCKET.get(manifestKey);
+  if (existing) return duplicate(env, ctx, existing, manifest);
+
+  const claim = await env.BUCKET.get(claimKey);
+  if (claim && (await claim.text()) !== manifest.sha256) return json(409, { ok: false, error: "id_taken" });
 
   const day = now.toISOString().slice(0, 10);
-  const today = await env.BUCKET.list({ prefix: `days/${day}/`, limit: 1000 });
-  if (today.objects.length >= dailyMax) return json(429, { ok: false, error: "daily_limit" });
+  const quota = await reserveDaily(env.BUCKET, day, manifest.id, dailyMax);
+  if (quota === null) return json(429, { ok: false, error: "rate_limited" });
+  if (!quota) return json(429, { ok: false, error: "daily_limit" });
+  if (!claim) {
+    const created = await env.BUCKET.put(claimKey, manifest.sha256, { onlyIf: { etagDoesNotMatch: "*" } });
+    if (!created) {
+      const winner = await env.BUCKET.get(claimKey);
+      if (!winner || (await winner.text()) !== manifest.sha256) return json(409, { ok: false, error: "id_taken" });
+    }
+  }
 
   const stored = {
     schema: SCHEMA,
@@ -124,16 +127,87 @@ async function receive(request, env, ctx) {
     sha256: manifest.sha256,
     files: manifest.files,
   };
+  // 同一编号的不同内容由 reservation 拒绝，同样内容可安全重试。
+  // manifest 是提交成功的标志：先写包，再以条件写入发布清单。
   await env.BUCKET.put(`${prefix}bundle.zip`, bundle, { httpMetadata: { contentType: "application/zip" } });
-  await env.BUCKET.put(`${prefix}manifest.json`, JSON.stringify(stored, null, 1), {
-    httpMetadata: { contentType: "application/json" },
+  const committed = await env.BUCKET.put(manifestKey, JSON.stringify(stored, null, 1), {
+    onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
   });
-  await env.BUCKET.put(`days/${day}/${manifest.id}`, "");
+  if (!committed) {
+    const winner = await env.BUCKET.get(manifestKey);
+    if (!winner) throw new Error("manifest disappeared");
+    return duplicate(env, ctx, winner, manifest);
+  }
+  await indexSubmission(env, ctx, stored);
+  return json(200, { ok: true, id: manifest.id });
+}
 
+/** 分页读当天已提交的编号；配额元数据与索引共用前缀，但不是反馈。 */
+async function dailyIds(bucket, day) {
+  const prefix = `days/${day}/`;
+  const ids = [];
+  let cursor;
+  do {
+    const listed = await bucket.list({ prefix, limit: 1000, cursor });
+    ids.push(...listed.objects.map((o) => o.key.slice(prefix.length)).filter((id) => ID_RE.test(id)));
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+  return ids;
+}
+
+/** 旧存储桶当天的索引也是配额：初始化时分页扫描，随后用 ETag 保护读改写。 */
+async function reserveDaily(bucket, day, id, max) {
+  const prefix = `days/${day}/`;
+  const key = prefix + ".quota.json";
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const current = await bucket.get(key);
+    let ids = [];
+    if (current) {
+      ids = JSON.parse(await current.text());
+      if (!Array.isArray(ids)) throw new Error("invalid daily quota");
+    } else {
+      ids = await dailyIds(bucket, day);
+    }
+    if (ids.includes(id)) return true;
+    if (ids.length >= max) return false;
+    try {
+      const result = await bucket.put(key, JSON.stringify([...ids, id]), {
+        onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+      });
+      if (result) return true;
+    } catch (error) {
+      // R2 单 key 每秒至多一次并发写；Workers 绑定把 10058 写在错误消息末尾。
+      // 只重试限流错误，每次重新读取 ETag 和配额，不能复用已经过期的写入条件。
+      if (error?.status !== 429 && !/\(10058\)$/.test(error?.message || "")) throw error;
+      if (attempt === 11) return null;
+      const delay = Math.min(1000 * 2 ** attempt, 2000) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  return null; // 争用尚未消退，不是当天额度已满；让客户端稍后原样重试。
+}
+
+async function duplicate(env, ctx, existing, manifest) {
+  let old = {};
+  try {
+    old = JSON.parse(await existing.text());
+  } catch {
+    old = {};
+  }
+  if (old.sha256 !== manifest.sha256) return json(409, { ok: false, error: "id_taken" });
+  // 崩溃在清单写入与索引之间时，原样重试应该补全索引。
+  await indexSubmission(env, ctx, old);
+  return json(200, { ok: true, id: manifest.id, duplicate: true });
+}
+
+async function indexSubmission(env, ctx, stored) {
+  const day = typeof stored.received_at === "string" && stored.received_at.slice(0, 10);
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !ID_RE.test(stored.id)) throw new Error("invalid stored manifest");
+  const marker = await env.BUCKET.put(`days/${day}/${stored.id}`, "", { onlyIf: { etagDoesNotMatch: "*" } });
+  if (!marker) return;
   const note = notify(env, stored);
   if (ctx && ctx.waitUntil) ctx.waitUntil(note);
   else await note;
-  return json(200, { ok: true, id: manifest.id });
 }
 
 function str(v, max) {
@@ -341,7 +415,9 @@ async function authorized(request, env) {
 async function adminGet(request, env, id) {
   if (!(await authorized(request, env))) return json(404, { ok: false, error: "not_found" });
   if (!ID_RE.test(id)) return json(404, { ok: false, error: "not_found" });
-  const obj = await env.BUCKET.get(`${keyPrefix(id)}bundle.zip`);
+  const prefix = keyPrefix(id);
+  if (!(await env.BUCKET.get(`${prefix}manifest.json`))) return json(404, { ok: false, error: "not_found" });
+  const obj = await env.BUCKET.get(`${prefix}bundle.zip`);
   if (!obj) return json(404, { ok: false, error: "not_found" });
   return new Response(obj.body, {
     headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${id}.zip"` },
@@ -352,8 +428,7 @@ async function adminList(request, env, url) {
   if (!(await authorized(request, env))) return json(404, { ok: false, error: "not_found" });
   const day = url.searchParams.get("day") || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(400, { ok: false, error: "bad_day" });
-  const listed = await env.BUCKET.list({ prefix: `days/${day}/`, limit: 1000 });
-  const ids = listed.objects.map((o) => o.key.split("/").pop()).filter((id) => ID_RE.test(id));
+  const ids = await dailyIds(env.BUCKET, day);
   const items = [];
   // R2 读请求彼此独立；有界并发保证不会一口气打开数百个请求，并保留列表顺序。
   for (let at = 0; at < ids.length; at += 6) {
