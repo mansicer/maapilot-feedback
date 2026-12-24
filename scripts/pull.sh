@@ -10,8 +10,12 @@ if [ "${1:-}" = "--list" ]; then
   exit 0
 fi
 id="${1:?用法：scripts/pull.sh <编号> | --list [日期]}"
-mkdir -p "downloads/$id"
-curl -fsS -H "Authorization: Bearer $FEEDBACK_ADMIN_TOKEN" -o "downloads/$id/bundle.zip" "$FEEDBACK_URL/$id"
-# 包来自匿名用户：只解压到它自己的空文件夹里，当数据看，不执行里面的任何东西
-unzip -q -o "downloads/$id/bundle.zip" -d "downloads/$id"
-echo "downloads/$id"
+# 每次取回都在新目录中操作。不覆盖旧文件；旧服务保存的包也按普通文件逐一校验。
+printf '%s\n' "$id" | grep -Eq '^fb-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$' || { echo "编号格式不对" >&2; exit 2; }
+mkdir -p downloads
+dest=$(mktemp -d "downloads/$id.XXXXXX")
+trap 'rm -rf "$dest"' 0
+curl -fsS -H "Authorization: Bearer $FEEDBACK_ADMIN_TOKEN" -o "$dest/bundle.zip" "$FEEDBACK_URL/$id"
+python3 "$(dirname "$0")/extract.py" "$dest"
+trap - 0
+echo "$dest"
