@@ -409,3 +409,29 @@ test("配额条件写入争用的重试次数有上限，返回临时限流而�
   assert.equal(writes, 12);
   assert.equal(e.BUCKET.objects.size, 0);
 });
+
+test("后台列表有界并行读取，保留顺序", async () => {
+  const e = env({ ADMIN_TOKEN: "admin" });
+  const ids = Array.from({ length: 13 }, (_, i) => `fb-20261120-0000${String(i).padStart(2, "0")}-aaaa`);
+  for (const id of ids) {
+    await e.BUCKET.put(`days/2026-11-20/${id}`, "");
+    await e.BUCKET.put(`${keyPrefix(id)}manifest.json`, JSON.stringify({ id }));
+  }
+  const get = e.BUCKET.get.bind(e.BUCKET);
+  let active = 0, peak = 0;
+  e.BUCKET.get = async (key) => {
+    peak = Math.max(peak, ++active);
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      return await get(key);
+    } finally {
+      active--;
+    }
+  };
+  const response = await handle(new Request("https://feedback.example/feedback?day=2026-11-20", {
+    headers: { authorization: "Bearer admin" },
+  }), e);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items.map((m) => m.id), ids);
+  assert.ok(peak > 1 && peak <= 6);
+});
